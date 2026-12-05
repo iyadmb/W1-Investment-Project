@@ -1,11 +1,13 @@
-"""Robustness test for the momentum rule on 18 large-cap US stocks.
+"""Robustness test for the momentum rule on 18 large-cap US stocks and the S&P 500.
 
-Rule: hold the stock next month if its return over the last L months was positive,
+Rule: hold next month if the asset's return over the last L months was positive,
 otherwise sit in cash. Compared with buy-and-hold.
 
 Tests, all in one run:
     - Lookbacks L = 1, 3, 6 and 12 months
-    - Two windows: 2020 to present, and 2007 to 2012 (includes the 2008 crash)
+    - Three windows: 2020 to present, 2007 to 2012 (includes the 2008 crash),
+      and 2000 to present (dot-com crash, 2008, 2020, 2022)
+    - 18 individual stocks, plus the S&P 500 index and SPY (not picked with hindsight)
     - With and without a trading cost each time the position switches
     - Return per unit of risk, as well as raw return
 
@@ -16,19 +18,21 @@ Usage:
     python Rule_Robustness.py
 
 Outputs (saved next to this script):
-    robustness_all_results.csv    one row per stock, window and lookback
-    robustness_summary.csv        averages across stocks, per window and lookback
+    robustness_all_results.csv    one row per asset, window and lookback
+    robustness_summary.csv        averages per window, group (stocks / index) and lookback
     robustness_comparison.png     one combined chart
 
 Maths (t = month, L = lookback):
     r_t      = P_t / P_(t-1) - 1                monthly return
     m_t      = P_t / P_(t-L) - 1                momentum over the last L months
-    w_t      = 1 if m_t > 0 else 0              1 = in the stock, 0 = in cash
+    w_t      = 1 if m_t > 0 else 0              1 = in the asset, 0 = in cash
     s_t      = w_(t-1) * r_t - c * |w_(t-1) - w_(t-2)|   rule return after switching cost c
     Growth   = prod(1 + x_t) - 1
     Return per unit of risk = annualised return / (monthly std * sqrt(12))
 
-Assumptions: cash earns 0%, prices adjusted for splits and dividends, buy-and-hold has no costs.
+Assumptions: cash earns 0%, buy-and-hold has no costs. Stock and SPY prices are adjusted
+for splits and dividends. ^GSPC is a price index and excludes dividends, so SPY is the
+cleaner comparison; ^GSPC is included because it has a longer history.
 SPCX and ANT are excluded (too little history).
 """
 
@@ -41,13 +45,14 @@ import pandas as pd
 import yfinance as yf
 
 # ---- Settings you can change -------------------------------------------------
-DATA_START = "2005-01-01"
+DATA_START = "1990-01-01"
 LOOKBACKS = [1, 3, 6, 12]
 COST_PER_SWITCH = 0.001   # 0.1% each time the position changes (set to 0 to ignore costs)
 
 WINDOWS = {
     "2020 to present": ("2020-01-01", None),
     "2007 to 2012": ("2007-01-01", "2012-12-31"),
+    "2000 to present": ("2000-01-01", None),
 }
 # ------------------------------------------------------------------------------
 
@@ -70,7 +75,12 @@ TICKERS = {
     "JNJ": "Johnson & Johnson",
     "XOM": "Exxon Mobil",
     "MA": "Mastercard",
+    "^GSPC": "S&P 500 index (price only)",
+    "SPY": "SPDR S&P 500 ETF",
 }
+INDEX_TICKERS = {"^GSPC", "SPY"}
+
+GROUP_LABELS = {"Stock": "Individual stocks", "Index": "S&P 500 (index and SPY)"}
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -139,7 +149,7 @@ def stats(returns: pd.Series, years: float) -> dict:
 
 
 def main() -> None:
-    # Download once per stock
+    # Download once per asset
     all_prices, failed = {}, []
     for ticker in TICKERS:
         try:
@@ -175,11 +185,12 @@ def main() -> None:
 
                 rows.append({
                     "Window": window_name,
+                    "Group": "Index" if ticker in INDEX_TICKERS else "Stock",
                     "Lookback (months)": lookback,
                     "Ticker": ticker,
-                    "Company": TICKERS[ticker],
+                    "Name": TICKERS[ticker],
                     "Months": len(wdf),
-                    "Months in stock": int(wdf["Position"].sum()),
+                    "Months invested": int(wdf["Position"].sum()),
                     "Switches": int(wdf["Trade"].sum()),
                     "Buy&Hold total growth": bh["total"],
                     "Rule total growth (no cost)": gross["total"],
@@ -198,10 +209,10 @@ def main() -> None:
     results = pd.DataFrame(rows)
     results.round(4).to_csv(BASE_DIR / "robustness_all_results.csv", index=False)
 
-    # Summary across stocks, per window and lookback
-    g = results.groupby(["Window", "Lookback (months)"], sort=False)
+    # Summary across assets, per window, group and lookback
+    g = results.groupby(["Window", "Group", "Lookback (months)"], sort=False)
     summary = g.apply(lambda d: pd.Series({
-        "Stocks tested": len(d),
+        "Assets tested": len(d),
         "Rule beats B&H (no cost)": int((d["Rule total growth (no cost)"] > d["Buy&Hold total growth"]).sum()),
         "Rule beats B&H (after cost)": int((d["Rule total growth (after cost)"] > d["Buy&Hold total growth"]).sum()),
         "Avg annualised gap (no cost)": (d["Rule annualised (no cost)"] - d["Buy&Hold annualised"]).mean(),
@@ -216,23 +227,25 @@ def main() -> None:
     # Printed overview
     print(f"\nCost per switch: {COST_PER_SWITCH:.2%}. Cash earns 0%.")
     for window_name in WINDOWS:
-        sub = summary[summary["Window"] == window_name]
-        if sub.empty:
-            continue
-        print(f"\n=== {window_name} ({int(sub['Stocks tested'].iloc[0])} stocks) ===")
-        show = pd.DataFrame({
-            "Lookback": sub["Lookback (months)"].astype(int),
-            "Beats B&H (no cost)": sub["Rule beats B&H (no cost)"].astype(int),
-            "Beats B&H (after cost)": sub["Rule beats B&H (after cost)"].astype(int),
-            "Avg gap p.a. (after cost)": sub["Avg annualised gap (after cost)"].map("{:+.1%}".format),
-            "B&H return/risk": sub["B&H avg return per risk"].map("{:.2f}".format),
-            "Rule return/risk": sub["Rule avg return per risk"].map("{:.2f}".format),
-            "Smaller drawdown": sub["Rule smaller drawdown"].astype(int),
-            "Avg switches": sub["Avg switches"].map("{:.0f}".format),
-        })
-        print(show.to_string(index=False))
-        if not_tested[window_name]:
-            print(f"Not tested (not enough history): {', '.join(not_tested[window_name])}")
+        for group, label in GROUP_LABELS.items():
+            sub = summary[(summary["Window"] == window_name) & (summary["Group"] == group)]
+            if sub.empty:
+                continue
+            print(f"\n=== {window_name}: {label} ({int(sub['Assets tested'].iloc[0])} tested) ===")
+            show = pd.DataFrame({
+                "Lookback": sub["Lookback (months)"].astype(int),
+                "Beats B&H (no cost)": sub["Rule beats B&H (no cost)"].astype(int),
+                "Beats B&H (after cost)": sub["Rule beats B&H (after cost)"].astype(int),
+                "Avg gap p.a. (after cost)": sub["Avg annualised gap (after cost)"].map("{:+.1%}".format),
+                "B&H return/risk": sub["B&H avg return per risk"].map("{:.2f}".format),
+                "Rule return/risk": sub["Rule avg return per risk"].map("{:.2f}".format),
+                "Smaller drawdown": sub["Rule smaller drawdown"].astype(int),
+                "Avg switches": sub["Avg switches"].map("{:.0f}".format),
+            })
+            print(show.to_string(index=False))
+        skipped = [t for t in not_tested[window_name] if t not in INDEX_TICKERS]
+        if skipped:
+            print(f"Not tested in {window_name} (not enough history): {', '.join(skipped)}")
     if failed:
         print(f"\nFailed to download: {', '.join(failed)}")
     print("Excluded (too little history): SPCX, ANT")
@@ -243,17 +256,20 @@ def main() -> None:
     axes = np.atleast_1d(axes)
     x = np.arange(len(LOOKBACKS))
     for ax, window_name in zip(axes, windows_present):
-        sub = summary[summary["Window"] == window_name].set_index("Lookback (months)").reindex(LOOKBACKS)
-        n = int(sub["Stocks tested"].iloc[0])
-        ax.bar(x - 0.2, sub["Avg annualised gap (no cost)"] * 100, width=0.4, label="No cost")
-        ax.bar(x + 0.2, sub["Avg annualised gap (after cost)"] * 100, width=0.4, label="After cost")
+        for offset, (group, label) in zip([-0.2, 0.2], GROUP_LABELS.items()):
+            sub = summary[(summary["Window"] == window_name) & (summary["Group"] == group)]
+            if sub.empty:
+                continue
+            sub = sub.set_index("Lookback (months)").reindex(LOOKBACKS)
+            ax.bar(x + offset, sub["Avg annualised gap (after cost)"] * 100, width=0.4, label=label)
+        n_stocks = results[(results["Window"] == window_name) & (results["Group"] == "Stock")]["Ticker"].nunique()
         ax.axhline(0, color="black", linewidth=0.8)
         ax.set_xticks(x)
         ax.set_xticklabels([f"{L} month" + ("s" if L > 1 else "") for L in LOOKBACKS])
-        ax.set_title(f"{window_name} ({n} stocks)")
+        ax.set_title(f"{window_name} ({n_stocks} stocks)")
         ax.set_xlabel("Rule lookback")
         ax.grid(axis="y", alpha=0.3)
-    axes[0].set_ylabel("Rule minus buy-and-hold,\naverage annualised return (% points)")
+    axes[0].set_ylabel("Rule minus buy-and-hold, after costs,\naverage annualised return (% points)")
     axes[0].legend()
     fig.suptitle("Momentum rule vs buy-and-hold: below zero means the rule did worse")
     plt.tight_layout()
